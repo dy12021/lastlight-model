@@ -12,6 +12,8 @@ import { addMaintenanceRequest } from "./sim/maintenance.js";
 import { mountWorkbench } from "./ui/workbench.js";
 import { mountPreferences } from "./ui/preferences.js";
 import { mountSaveManager } from "./ui/save-manager.js";
+import { createAutosave } from "./ui/autosave.js";
+import { createTabDraftStore } from "./ui/tab-draft.js";
 import { mountOptics } from "./ui/optics.js";
 import { mountEnding } from "./ui/ending.js";
 import { renderDeviceImage } from "./ui/screens.js";
@@ -24,12 +26,42 @@ let k,
   events = [],
   output = [],
   busy = false,
+  replacing = false,
   maintenanceDelivered = false,
   workbench = null,
   optics = null,
   ending = null,
   after = 0,
   showBoot = true;
+const autosave = createAutosave({
+  storage: {
+    getItem: (key) => localStorage.getItem(key),
+    setItem: (key, raw) => localStorage.setItem(key, raw),
+  },
+  key: KEY,
+  locks: navigator.locks,
+  onConflict: () => {
+    $("save-conflict").textContent =
+      "另一个标签页已保存新进度；本页世界操作与自动存档已暂停。可先导出本页现场，复制未发送草稿，再刷新。";
+  },
+});
+const tabDraft = createTabDraftStore({
+  storage: {
+    getItem: (key) => sessionStorage.getItem(key),
+    setItem: (key, raw) => sessionStorage.setItem(key, raw),
+    removeItem: (key) => sessionStorage.removeItem(key),
+  },
+  key: KEY + ":tab-draft",
+  revision: () => autosave.revision,
+});
+function canMutate() {
+  if (autosave.conflicted) return false;
+  try { return autosave.check(); }
+  catch { return true; } // blocked storage still allows memory-only play
+}
+window.addEventListener("storage", (event) => {
+  if (event.key === KEY || event.key === null) canMutate();
+});
 function payload() {
   return {
     kernel: k.snapshot(),
@@ -40,14 +72,16 @@ function payload() {
     events,
     maintenanceDelivered,
     session: h.session,
-    draft: $("input").value,
   };
 }
-function save() {
+async function save() {
   try {
-    localStorage.setItem(KEY, JSON.stringify(payload()));
+    const written = await autosave.write(JSON.stringify(payload()));
+    if (written && !replacing) persistDraft();
+    return written;
   } catch {
     $("notices").textContent = "[storage] 存档不可写，当前会话仍可继续。";
+    return false;
   }
 }
 function render() {
@@ -61,11 +95,7 @@ function render() {
   workbench?.refresh();
   ending?.refresh();
 }
-function init(fresh = false) {
-  let saved;
-  try {
-    if (!fresh) saved = JSON.parse(localStorage.getItem(KEY));
-  } catch {}
+function init(saved = null) {
   try {
     k = createKernel(saved?.kernel);
   } catch {
@@ -129,7 +159,38 @@ function init(fresh = false) {
   $("input").value = saved?.draft || "";
   inputController.resize();
   render();
-  save();
+}
+function initialPayload() {
+  try { return JSON.parse(autosave.readInitial()); }
+  catch { return null; }
+}
+async function replaceScene(next) {
+  if (replacing || busy || !canMutate())
+    throw new Error("本页正在运行或存档已过期，请先导出现场，再刷新。");
+  const before = structuredClone(payload());
+  const oldDraft = snapshotDraft();
+  const display = { output: [...output], after, showBoot };
+  replacing = true;
+  $("run").disabled = true;
+  $("input").readOnly = true;
+  try {
+    init(next);
+    if (!(await save())) throw new Error("未写入存档，请检查冲突或存储空间");
+    previousDraft = null;
+    $("restore-draft").hidden = true;
+    tabDraft.clear();
+  } catch (error) {
+    init(before);
+    ({ output, after, showBoot } = display);
+    restoreDraftSnapshot(oldDraft);
+    render();
+    throw error;
+  } finally {
+    replacing = false;
+    $("run").disabled = false;
+    $("input").readOnly = false;
+    persistDraft();
+  }
 }
 function print(command, text) {
   output.push({ command, text, at: h.context.serial });
@@ -206,7 +267,7 @@ function showHelp() {
   $("help-content").textContent = help;
   if (!$("help-dialog").open) $("help-dialog").showModal();
 }
-function slash(source) {
+async function slash(source) {
   switch (source) {
     case "/help":
       showHelp();
@@ -234,8 +295,7 @@ function slash(source) {
       $("context-reset").hidden = false;
       break;
     case "/new confirm":
-      restartContext();
-      break;
+      return restartContext();
     case "/reset":
       print(
         source,
@@ -244,10 +304,11 @@ function slash(source) {
       break;
     case "/reset confirm":
       try {
-        localStorage.removeItem(KEY);
-      } catch {}
-      init(true);
-      save();
+        await replaceScene(null);
+      } catch (error) {
+        $("notices").textContent = "[storage] 重置未完成：" + error.message;
+        return false;
+      }
       break;
     case "/end":
       print(source, JSON.stringify(k.story.status(), null, 2));
@@ -256,12 +317,12 @@ function slash(source) {
       print(source, "[error] 未知界面命令。输入 /help 查看帮助。");
   }
 }
-function restartContext() {
-  if (busy) return;
+async function restartContext() {
+  if (busy || replacing || !canMutate()) return false;
   const result = h.restartContext();
   if (!result.ok) {
     $("notices").textContent = result.warnings.map((e) => e.text).join("\n");
-    return;
+    return false;
   }
   events = [];
   output = [];
@@ -275,21 +336,35 @@ function restartContext() {
   $("notices").textContent = "";
   $("context-reset").hidden = true;
   render();
-  save();
-  $("input").focus();
+  busy = true;
+  $("run").disabled = true;
+  $("input").readOnly = true;
+  try { await save(); }
+  finally {
+    busy = false;
+    $("run").disabled = false;
+    $("input").readOnly = false;
+    $("input").focus();
+  }
+  return true;
 }
 async function submit() {
-  if (busy) return;
+  if (busy || replacing) return;
   inputController.dismiss();
   const source = $("input").value.trim();
   if (!source) return;
+  const isInterface = source.startsWith("/") && !source.startsWith("//");
+  if ((!isInterface || ["/new confirm", "/reset confirm"].includes(source)) && !canMutate())
+    return false;
   inputController.remember(source);
   $("notices").textContent = "";
-  if (source.startsWith("/") && !source.startsWith("//")) {
-    slash(source);
+  if (isInterface) {
+    const result = await slash(source);
+    if (result === false) return false;
     $("input").value = "";
     inputController.resize();
     $("input").focus();
+    persistDraft();
     return;
   }
   busy = true;
@@ -327,7 +402,7 @@ async function submit() {
     if (!previousEnding && k.story.state.ending && !$("optics-dialog").open)
       ending?.play();
     $("stream").scrollTop = $("stream").scrollHeight;
-    save();
+    await save();
     return (
       !result.results.some(
         (block) =>
@@ -344,6 +419,7 @@ async function submit() {
     $("run").disabled = false;
     $("input").readOnly = false;
     $("input").focus();
+    persistDraft();
   }
 }
 $("composer").onsubmit = (e) => {
@@ -370,6 +446,27 @@ const inputController = bindInput($("input"), {
   },
 });
 let previousDraft = null;
+function snapshotDraft() {
+  const input = $("input");
+  return {
+    input: { text: input.value, start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection },
+    previousDraft,
+  };
+}
+function restoreDraftSnapshot(draft) {
+  if (!draft?.input || typeof draft.input.text !== "string") return;
+  const input = $("input");
+  input.value = draft.input.text;
+  if (Number.isInteger(draft.input.start) && Number.isInteger(draft.input.end))
+    input.setSelectionRange(draft.input.start, draft.input.end, draft.input.direction);
+  previousDraft = typeof draft.previousDraft?.text === "string" && Number.isInteger(draft.previousDraft.caret)
+    ? draft.previousDraft : null;
+  $("restore-draft").hidden = previousDraft === null;
+  inputController.resize();
+}
+function persistDraft() {
+  if (!replacing) tabDraft.write(snapshotDraft());
+}
 const setDraft = (text, caret) => {
   inputController.dismiss();
   $("input").value = text;
@@ -377,6 +474,7 @@ const setDraft = (text, caret) => {
   if (window.matchMedia("(max-width:860px)").matches) toolPanel.open(false);
   $("input").focus();
   $("input").setSelectionRange(caret, caret);
+  persistDraft();
 };
 const toolPanel = mountToolPanel({
   tools,
@@ -408,6 +506,7 @@ $("restore-draft").onclick = () => {
     setDraft(previousDraft.text, previousDraft.caret);
     previousDraft = null;
     $("restore-draft").hidden = true;
+    persistDraft();
   }
 };
 $("fullscreen-button").onclick = async () => {
@@ -436,11 +535,21 @@ for (const button of document.querySelectorAll("[data-help-draft]"))
     );
   };
 $("help-dialog").addEventListener("close", () => $("input").focus());
-init();
+const initial = initialPayload();
+init(initial);
+const recoveredDraft = tabDraft.read();
+if (recoveredDraft) restoreDraftSnapshot(recoveredDraft);
+// Existing world loads never rewrite the shared value just for opening a tab.
+if (!autosave.hasBaseline) void save();
+for (const event of ["input", "keyup", "select", "click"])
+  $("input").addEventListener(event, persistDraft);
+window.addEventListener("pagehide", persistDraft);
+persistDraft();
 workbench = mountWorkbench({ root: $("tool-panel"), getKernel: () => k });
 mountPreferences();
 optics = mountOptics({
   onCalibrated: (record) => {
+    if (!canMutate()) return;
     k.story.state.optics = { ...record, at: k.clock.iso };
     k.vfs.write(
       "/var/log/kiwi/optics-calibration.json",
@@ -458,7 +567,7 @@ ending.refresh();
 mountSaveManager({
   getPayload: payload,
   contentId: KEY_FINGERPRINT,
-  isBusy: () => busy,
+  isBusy: () => busy || replacing,
   importPayload: async (value) => {
     const candidate = createKernel(value.kernel);
     if (
@@ -466,19 +575,6 @@ mountSaveManager({
       candidate.story.state.key !== JSON.parse(AUTHORITY_FILE).archive_key
     )
       throw new Error("授权密钥与归档不匹配");
-    const raw = JSON.stringify(value),
-      old = localStorage.getItem(KEY);
-    localStorage.setItem(KEY, raw);
-    try {
-      init();
-      previousDraft = null;
-      $("restore-draft").hidden = true;
-      render();
-    } catch (e) {
-      if (old === null) localStorage.removeItem(KEY);
-      else localStorage.setItem(KEY, old);
-      init();
-      throw e;
-    }
+    await replaceScene(value);
   },
 });
